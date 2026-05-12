@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -62,8 +63,69 @@ func TestFetchSkipsNotFound(t *testing.T) {
 		t.Fatal("expected error for 404 response")
 	}
 
-	if err.Error() != "skip404" {
-		t.Fatalf("expected skip404 error, got %v", err)
+	if !errors.Is(err, errNotFound) {
+		t.Fatalf("expected not found error, got %v", err)
+	}
+}
+
+func TestStoreZeroValueCanPut(t *testing.T) {
+	var store Store
+
+	item := Item{ID: "id-1", Data: "payload"}
+	store.Put(item)
+
+	got, ok := store.Get(item.ID)
+	if !ok {
+		t.Fatal("expected item to be stored")
+	}
+
+	if got != item {
+		t.Fatalf("expected %+v, got %+v", item, got)
+	}
+}
+
+func TestIngestHonorsConcurrencyLimit(t *testing.T) {
+	var active int32
+	var maxActive int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current := atomic.AddInt32(&active, 1)
+		for {
+			peak := atomic.LoadInt32(&maxActive)
+			if current <= peak || atomic.CompareAndSwapInt32(&maxActive, peak, current) {
+				break
+			}
+		}
+		defer atomic.AddInt32(&active, -1)
+
+		time.Sleep(50 * time.Millisecond)
+
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(Item{ID: r.URL.Path, Data: "payload"}); err != nil {
+			t.Fatalf("failed to write response: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	urls := []string{
+		srv.URL + "/one",
+		srv.URL + "/two",
+		srv.URL + "/three",
+		srv.URL + "/four",
+		srv.URL + "/five",
+		srv.URL + "/six",
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	store := NewStore()
+	if err := Ingest(ctx, urls, 2, store); err != nil {
+		t.Fatalf("ingest returned error: %v", err)
+	}
+
+	if got := atomic.LoadInt32(&maxActive); got > 2 {
+		t.Fatalf("expected at most 2 concurrent requests, got %d", got)
 	}
 }
 

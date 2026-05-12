@@ -14,6 +14,8 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+var errNotFound = errors.New("not found")
+
 type Item struct {
 	ID   string `json:"id"`
 	Data string `json:"data"`
@@ -33,6 +35,9 @@ func NewStore() *Store {
 func (s *Store) Put(item Item) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.data == nil {
+		s.data = make(map[string]Item)
+	}
 	s.data[item.ID] = item
 }
 
@@ -45,9 +50,8 @@ func (s *Store) Get(id string) (Item, bool) {
 
 func (s *Store) Len() int {
 	s.mu.RLock()
-	n := len(s.data)
-	s.mu.RUnlock()
-	return n
+	defer s.mu.RUnlock()
+	return len(s.data)
 }
 
 func (s *Store) Delete(id string) error {
@@ -86,6 +90,11 @@ func fetchOnce(ctx context.Context, client *http.Client, url string) (*http.Resp
 	return client.Do(req)
 }
 
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, body)
+	_ = body.Close()
+}
+
 func fetch(ctx context.Context, client *http.Client, url string) (Item, error) {
 	var resp *http.Response
 
@@ -96,30 +105,22 @@ func fetch(ctx context.Context, client *http.Client, url string) (Item, error) {
 		}
 		resp = r
 		if resp.StatusCode == http.StatusNotFound {
-			// drains HTTP response body, close body without reading it
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			return errors.New("skip404")
+			drainAndClose(resp.Body)
+			return errNotFound
 		}
 		if resp.StatusCode >= 500 {
-			// drains HTTP response body, close body without reading it
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			return fmt.Errorf("retryable %d", resp.StatusCode)
+			drainAndClose(resp.Body)
+			return fmt.Errorf("retryable status %d", resp.StatusCode)
 		}
 		return nil
 	})
 
 	if err != nil {
-		if err.Error() == "skip404" {
-			return Item{}, err
-		}
 		return Item{}, err
 	}
 
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// non-404, non-2xx -> fatal
 		return Item{}, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 
@@ -136,14 +137,15 @@ func Ingest(ctx context.Context, urls []string, concurrency int, store *Store) e
 		Timeout: 10 * time.Second,
 	}
 	g, ctx := errgroup.WithContext(ctx)
+	if concurrency > 0 {
+		g.SetLimit(concurrency)
+	}
 
-	// 1.12+ gives each iteration of a range loop its own copy of the element
 	for _, u := range urls {
 		g.Go(func() error {
 			it, err := fetch(ctx, client, u)
 			if err != nil {
-				// tolerate 404 marker
-				if err.Error() == "skip404" {
+				if errors.Is(err, errNotFound) {
 					return nil
 				}
 				return err
