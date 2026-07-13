@@ -1,4 +1,4 @@
-package leetcode
+package main
 
 func minimumSemesters(n int, relations [][]int) int {
 	graph := [][]int{}
