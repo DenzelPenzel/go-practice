@@ -57,14 +57,6 @@ type Task struct {
 	Index       int
 }
 
-func max(i, j int) int {
-	if i > j {
-		return i
-	}
-
-	return j
-}
-
 type PQ []*Task
 
 func (this PQ) Len() int {
