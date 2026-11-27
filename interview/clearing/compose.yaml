@@ -1,0 +1,52 @@
+services:
+  primary:
+    build:
+      context: deploy
+      target: primary
+    environment:
+      POSTGRES_USER: clearing
+      POSTGRES_PASSWORD: clearing
+      POSTGRES_DB: clearing
+    command: ["postgres", "-c", "wal_level=replica", "-c", "wal_keep_size=256MB"]
+    volumes:
+      - primary:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "clearing", "-d", "clearing"]
+      interval: 1s
+      timeout: 3s
+      retries: 40
+  replica:
+    build:
+      context: deploy
+      target: replica
+    environment:
+      PGPASSWORD: clearing
+    volumes:
+      - replica:/var/lib/postgresql/data
+    depends_on:
+      primary:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "psql -h 127.0.0.1 -U clearing -d clearing -Atc 'select pg_is_in_recovery()' | grep -qx t"]
+      interval: 1s
+      timeout: 3s
+      retries: 40
+  pgbouncer:
+    build:
+      context: deploy
+      target: pgbouncer
+    ports:
+      - "127.0.0.1:${CLEARING_PORT:-16432}:6432"
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=clearing psql -h 127.0.0.1 -p 6432 -U clearing -d clearing_rw -Atc 'select 1' | grep -qx 1"]
+      interval: 1s
+      timeout: 3s
+      retries: 40
+    depends_on:
+      primary:
+        condition: service_healthy
+      replica:
+        condition: service_healthy
+volumes:
+  primary:
+  replica:
